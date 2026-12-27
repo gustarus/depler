@@ -3,9 +3,7 @@
   "host": "",
   "code": "",
   "release": "",
-  "image": {
-    "no-cache": true
-  },
+  "image": {},
   "container": {
     "detach": true,
     "restart": "unless-stopped"
@@ -21,18 +19,23 @@
     "restrict": false,
     "credentials": {}
   },
-  "proxy": {
-    "name": "localhost"
-  },
   "ssl": {
     "restart": true
   },
   "certbot": {
-    "d": "",
     "nginx": true,
     "n": true,
     "agree-tos": true,
     "email": "foo@bar.com",
     "redirect": true
+  },
+  "build": {},
+  "environment": {
+    "required": []
+  },
+  "health": {
+    "enabled": false,
+    "timeout": 60,
+    "interval": 2
   }
 }

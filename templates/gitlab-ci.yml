@@ -1,0 +1,54 @@
+# Include this file at a pinned revision and extend the hidden job.
+# Requires a privileged Docker-in-Docker runner with shared /certs/client.
+.depler-rollout:
+  stage: deploy
+  image: docker:29.10.2-cli
+  services:
+    - docker:29.10.2-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  environment: production
+  resource_group: production
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: manual
+      allow_failure: false
+  before_script:
+    - |
+      set -eu
+      apk add --no-cache git nodejs npm openssh-client
+      node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
+      : "${DEPLOY_APP:?}" "${DEPLOY_USER:?}" "${DEPLOY_HOST:?}" "${DEPLER_VERSION:?}"
+      echo "$DEPLER_VERSION" | grep -Eq '^2\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+      npm install -g --ignore-scripts --no-audit --no-fund "depler@$DEPLER_VERSION"
+    - !reference [.depler-setup, before_script]
+  script:
+    - depler_rollout --cache
+
+.depler-setup:
+  before_script:
+    - |
+      set -eu
+      test "$(depler --version)" = "$DEPLER_VERSION"
+      test -s "$SSH_PRIVATE_KEY"
+      test -s "$SSH_KNOWN_HOSTS"
+      umask 077
+      mkdir -p "$HOME/.ssh"
+      cp "$SSH_PRIVATE_KEY" "$HOME/.ssh/deploy"
+      cp "$SSH_KNOWN_HOSTS" "$HOME/.ssh/known_hosts"
+      chmod 600 "$HOME/.ssh/deploy" "$HOME/.ssh/known_hosts"
+      cat > "$HOME/.ssh/config" <<'SSH'
+      Host *
+        BatchMode yes
+        IdentitiesOnly yes
+        IdentityFile ~/.ssh/deploy
+        StrictHostKeyChecking yes
+        UserKnownHostsFile ~/.ssh/known_hosts
+      SSH
+      depler_rollout() {
+        depler deploy --as registry --config depler.json --code "$DEPLOY_APP" \
+          --host "$DEPLOY_USER@$DEPLOY_HOST" --release "$CI_COMMIT_SHA" "$@" .
+      }

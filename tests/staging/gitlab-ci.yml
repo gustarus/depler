@@ -1,0 +1,39 @@
+# Select this CI configuration in a dedicated staging project only.
+include:
+  - local: /templates/gitlab-ci.yml
+
+verify:staging:
+  extends: .depler-rollout
+  environment: staging
+  resource_group: depler-staging
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+  before_script:
+    - |
+      set -eu
+      apk add --no-cache git nodejs npm openssh-client
+      node --version
+      node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
+      npm ci --no-fund --no-audit
+      npm pack
+      export DEPLER_VERSION=$(node -p "require('./package.json').version")
+      sha256sum "depler-$DEPLER_VERSION.tgz"
+      npm install -g --ignore-scripts --no-audit --no-fund "./depler-$DEPLER_VERSION.tgz"
+      export DEPLOY_APP=depler-staging
+      export DEPLOY_HOST="${STAGING_HOST:?}" DEPLOY_USER="${STAGING_USER:?}"
+      export SSH_PRIVATE_KEY="${STAGING_KEY:?}" SSH_KNOWN_HOSTS="${STAGING_KNOWN_HOSTS:?}"
+      cd tests/staging
+    - !reference [.depler-setup, before_script]
+  script:
+    - depler_rollout --cache --with-tests
+    - |
+      result=$(ssh "$DEPLOY_USER@$DEPLOY_HOST" 'set -eu
+        docker inspect --format "{{.Config.Image}} {{.State.Health.Status}}" depler-staging
+        docker exec depler-staging cat /dependency /test-run
+        docker inspect --format "{{range .Mounts}}{{.Name}} {{.Destination}}{{end}}" depler-staging | grep -Fx "depler-staging-data /data"
+        docker network inspect depler-metrics --format "{{range .Containers}}{{.Name}}{{end}}" | grep -Fx depler-staging
+      ')
+      printf '%s\n' "$result"
+      test "$(printf '%s\n' "$result" | head -1)" = "$CI_REGISTRY_IMAGE/staging:$CI_COMMIT_SHA healthy"

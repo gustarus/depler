@@ -1,251 +1,149 @@
-# Depler ![docker](https://img.shields.io/badge/-docker_deploy-333?style=flat-square&logo=docker) ![with love](https://img.shields.io/badge/-with_love-ff69b4?style=flat-square) ![hardcore](https://img.shields.io/badge/-hardcore-orange?style=flat-square)
-**Easily deploy your docker app to single remote host without dependencies**.
-No registry. No swarm (actually, optional). No kubernetes.
-Only hardcore. Only single remote machine.
-What you only need: it is docker on both - local and remote machines.
+# Depler
 
-## Installation
-**0. Install docker**
+Deploy a Docker container to one Linux host over SSH. Build on the target, transfer an image archive, or use a registry. Read the [migration guide](docs/migration.md) before upgrading from 1.18.1.
 
-This package requires docker on both: local and remote machines.
-Just google for `install docker %os%`.
+## Try the local checkout
 
-**1. Install the package**
+Use Node.js 22 or later, npm, an SSH client with a verified host key, and Docker on the target. Install Docker on the build machine for `image` and `registry`. The `source` strategy needs rsync on both machines. The target needs a POSIX shell, awk and mktemp.
 
-Install as local package to link with `./node_modules/.bin`.
-```bash
-npm i --save-dev depler
+```sh
+npm ci
+npm test
+node dist/index.js --help
+npm pack
 ```
 
-Install globally to use `depler deploy` from everywhere.
-```bash
-npm i -g depler
-```
+For an integration check run `npm run test:docker` on a disposable Docker host. It starts a private registry without host ports, two builders and a temporary application container. It exercises dependency reuse, a changed lockfile, a failing test, a clean rebuild and health recovery. Docker needs access to the Registry, BuildKit and Alpine images.
 
-**2. Expose port `80` in your dockerfile**
+Install the resulting tarball into a separate test directory with `npm install /path/to/depler-2.0.0.tgz` and use `npx --no-install depler`. The examples below assume the CLI is on PATH.
 
-By default `depler` thinks that you expose port `80` in your dockerfile like below.
-In the future, we will improve this feature and will implement ability to bind to another port via argument.
-But now, please, expose this port in your dockerfile.
-```dockerfile
-# run the app
-CMD ["node", "server.js", "--port", "80"]
-EXPOSE 80
-```
+## Deploy an application
 
-**3. [optional] Add scripts to package.json**
+Save the following as `depler.json`. The example uses GitLab CI credentials and a runtime file on the deployment host. Enable the health check only for an image with a Docker `HEALTHCHECK`.
 
-Add script to your package.json because commands usually too long to type them every time in console.
 ```json
 {
-  "scripts": {
-    "deploy": "./node_modules/.bin/depler deploy ..."
+  "registry": {
+    "host": "$CI_REGISTRY",
+    "path": "$CI_PROJECT_PATH",
+    "username": "$CI_REGISTRY_USER",
+    "password": "$CI_REGISTRY_PASSWORD"
+  },
+  "environment": {
+    "file": "/data/api/runtime.env",
+    "required": ["DATABASE_URL"]
+  },
+  "container": {
+    "publish": "127.0.0.1:8080:8080",
+    "network": ["backend", "metrics"],
+    "env": ["NODE_ENV=production"]
+  },
+  "health": { "enabled": true, "timeout": 120, "interval": 3 }
+}
+```
+
+Provision the runtime file once from a trusted machine. Keep the input outside the build context.
+
+```sh
+depler env sync --host deploy@example.org --config depler.json --from /secure/api.env
+```
+
+Run the following from the checked-out project in CI. Use `--config` explicitly. With no file Depler uses its built-in defaults.
+
+```sh
+depler validate --code api --host deploy@example.org --as registry --config depler.json --release "$CI_COMMIT_SHA" .
+depler deploy --code api --host deploy@example.org --as registry --config depler.json --release "$CI_COMMIT_SHA" .
+```
+
+`validate` resolves the build context, image reference, Docker options and runtime configuration. It reads a configured environment file on the target. It does not build, contact the registry or start containers. Docker still validates its own flags, image, ports and permissions at execution time. `deploy` runs these checks automatically and logs step durations.
+
+| Strategy | Delivery |
+| --- | --- |
+| `--as registry` | Log in locally, build, push the release tag and pull it with a temporary Docker config on the target. |
+| `--as image` | Build locally and use Docker save, scp and Docker load. |
+| `--as source` | Upload with rsync and build on the target. Exclude secrets from the source directory. The transfer excludes the root `.git`, `.env` and `.env.*` files and applies directory `.gitignore` filters. |
+
+For a private registry outside the registry strategy, provision access on the build machine yourself. Local `docker login` updates the caller's Docker configuration. Prefer an isolated runner. Depler sends registry passwords on stdin.
+
+See the [GitLab staging check](docs/migration.md#gitlab-staging-check) for a complete rehearsal with an unpublished package.
+
+## GitLab build cache
+
+For new pipelines use the [shared GitLab job](templates/gitlab-ci.yml) and [setup instructions](docs/migration.md#shared-gitlab-job). The shared job uses `depler_rollout --cache`. Projects with tests set their script to `depler_rollout --cache --with-tests`. These pass the same flags to `depler deploy`. For example, to build locally with a configured registry and builder, use
+
+```sh
+depler build --tag api:v1 --config depler.json --cache --with-tests .
+```
+
+The commands `build`, `deploy` and `validate` share these options. Validation checks the configuration and Dockerfile without building or running tests.
+
+- `--cache` imports and exports Buildx registry cache. `--no-cache` bypasses reads and exports. Without a flag the CLI uses the project configuration, defaulting to a clean build.
+- `--with-tests` requires a local Dockerfile with a `tested` stage containing a `RUN` instruction. Connect it to the selected target through `FROM` or `COPY --from`. Depler checks these common references and bypasses cache from that stage onward. Name each later stage (for example `AS runtime`) to keep dependency caching. An unnamed later stage causes a clean build.
+- Without `--with-tests` there is no test stage requirement. Docker still executes instructions required by the target. Depler does not inject a test command or remove steps from your Dockerfile.
+
+To enable caching in one project, use this optional section.
+
+```json
+{
+  "build": {
+    "cache": {
+      "enabled": true,
+      "storage": "registry",
+      "mode": "max",
+      "ref": "${CI_REGISTRY_IMAGE}:buildcache"
+    }
   }
 }
 ```
 
-## Examples
-### Copy-and-paste source code to remote host → build docker image remotely → run docker container remotely
-Take a look at this command.
-```bash
-depler deploy --code my-nodejs-app --host web@192.168.1.22 --as source .
+- An explicit cache flag overrides `build.cache.enabled` and `image.no-cache`. `image.no-cache: false` by itself enables ordinary Docker layer reuse.
+- The cache defaults to `CI_REGISTRY_IMAGE:buildcache` in GitLab or `registry.host/registry.path:buildcache` elsewhere. Use different tags for the cache and the application. Isolate write access by project and trust level. Serialize writers to the same cache tag.
+- In GitLab, Depler creates a temporary `docker-container` builder and removes it after the attempt. For Docker-in-Docker over TLS, it creates a temporary Docker context using the runner's client certificates and removes it after the builder. Set `build.cache.builder` or `BUILDX_BUILDER` to reuse an existing builder. Outside GitLab, the selected builder must support registry export.
+- Cached builds use `--load` and default to `--pull`. Use one target platform. Cache export uses `ignore-error=true`. An unavailable builder or a build failure still fails deployment.
+- `min` stores only layers used in the final image. The default `max` includes intermediate layers. Budget registry storage and transfer accordingly. Apply retention at the registry. Depler never runs a global prune.
+- Use `image.no-cache-filter` only with a matching named Dockerfile stage. Keep the tested stage in the final image dependency chain. Copy the lockfile and install inputs before copying application code. A cached `RUN` can skip tests or package updates. Rebuild cleanly when external inputs change.
+
+See Docker's [registry cache](https://docs.docker.com/build/cache/backends/registry/), [invalidation rules](https://docs.docker.com/build/cache/invalidation/) and [build secrets](https://docs.docker.com/build/building/secrets/). Keep credentials out of build arguments and copied files. Use BuildKit secret mounts for build-only credentials.
+
+## Runtime environment
+
+`environment.file` and `container.env-file` refer to one absolute path on the Docker CLI host. If both are given they must match. With no `--host` or configured host, the env commands operate locally.
+
+```sh
+depler env list --host deploy@example.org --config depler.json
+depler env validate --host deploy@example.org --config depler.json
+depler env set API_TOKEN --host deploy@example.org --config depler.json < /secure/token
+depler env unset OLD_TOKEN --host deploy@example.org --config depler.json
+depler env sync --host deploy@example.org --config depler.json < /secure/api.env
 ```
 
-> Bro, deploy the app (`deploy`) for me with repository name `my-nodejs-app` (`--code`) to host `192.168.1.22` as user `web` (`--host`) using `source` strategy (`--as source`) and run it on port `8080` ([default config](defaults.json)).
+`list` prints names only. `set` reads one value from stdin. `sync` replaces the whole file after validation. Use one `KEY=value` per line with shell-style key names, no duplicate keys or multiline values. Blank lines and comments are allowed. Quotes in the file are literal. A required key must have a nonempty value. Individual edits may temporarily omit a required key. `sync`, `validate` and rollout enforce the complete list.
 
-The flag `---as source` tells tool that we should copy source code to remote host → build image → run container on remote host.
+Writes use a lock directory and an atomic rename with mode 0600. Use a private parent directory owned by the deployment user. Replacing the file changes its ownership to the writer. A failed or interrupted host can leave a `.lock` directory. Confirm there is no writer before removing it.
 
-### Build docker image locally → transfer image to remote host → run docker container remotely
-Almost the same command, but instead of `--as source` we should pass `--as image` flag.
-```bash
-depler deploy --code my-nodejs-app --host web@192.168.1.22 --as image .
+Keep ordinary settings in `container.env`. They take precedence over file values. Inline entries travel through stdin into a temporary file on the target. Docker administrators can still inspect the environment. Config files are trusted input. Use `${NAME}` placeholders for local environment variables, `$$` for a literal dollar sign, and `$NAME` only in registry settings. Missing variables in a consumed section fail the command. An explicitly empty value stays empty.
+
+## Restart and recovery
+
+```sh
+depler redeploy --code api --host deploy@example.org --tag registry.example.org/team/api:v42 --config depler.json
 ```
 
-This flag tells tool that we should build image locally first → transfer it to remote host → run container on remote host.
+`redeploy` is an alias for `run`. It reuses the given tag without building. Supply `--pull` to refresh the image with existing target credentials. Docker may pull a missing image when creating a container.
 
-### Deploy your app to raspberry pi from something else
-I run into some problems when I tried to deploy my app from OS X to Raspberry PI (both have different architectures).
-So, my workaround is easy: deploy only source code of the app and build image remotely from different docker image.
+Depler creates a candidate before stopping the old container. It locks replacement by container name, renames the old container, starts the candidate and attaches additional networks. With health checks off, it verifies the running state once. With checks on it waits for `healthy` and fails on `unhealthy`, exit or timeout. Timeout and polling interval are in seconds, defaulting to 60 and 2. Docker command duration can extend the wait.
 
-Take a look at this command.
-It says to the tool: *bro, deploy the app (`deploy`) with repository name `my-nodejs-app` (`--code`) to host `192.168.1.22` as user `web` (`--host`) using `source` strategy (`--as source`) and build the image with arg `FROM=arm64v8/node:10.16.1-buster-slim` (`--build-arg`) and run the container on port `8080` (default config)*.
-```bash
-depler deploy --code my-nodejs-app --host web@192.168.1.22 --as source --build-arg FROM=arm64v8/node:10.16.1-buster-slim .
-```
+A failed replacement attempts to remove the candidate and restore the old name and running state. A successful replacement removes the old container. Expect downtime. Recovery does not undo volume writes, schema migrations, file edits or image pushes. After a host failure check Docker state and `/tmp/depler-<code>.lock` before retrying.
 
-My dockerfile for the app looks like below.
-```dockerfile
-#!/bin/bash
-ARG FROM=mhart/alpine-node:10.16
-FROM ${FROM}
-# ...
-```
+## Other commands
 
-As you see, I have default value for base image name (`mhart/alpine-node:10.16`), but I override this value with `--build-arg` and set this arg to `arm64v8/node:10.16.1-buster-slim` on docker build stage.
+Use `depler <command> --help` for flags. `image` and `container` accept Docker flags without leading dashes. Arrays repeat flags, true emits a switch and false omits it. Use a string for an option that requires the literal value `false`.
 
-## Scenario
-Deploy tells tool to run the image as a single detached container with te following scenario:
-1. Stop all containers with matched name.
-2. Run new container with the tag.
+| Commands | Purpose |
+| --- | --- |
+| `build`, `login`, `push`, `pull` | Build a tag, authenticate or transfer an exact tag. |
+| `archive`, `transfer`, `load`, `upload`, `clean` | Manage temporary files for a tag. Use `clean --image` only to remove that specific target image tag. |
+| `folder-dump`, `database-dump` | Copy a directory with rsync or stream a MySQL dump. Use `--password-stdin` for MySQL. |
+| `publish`, `ssl` | Install the bundled nginx template or request a certificate with Certbot. Configure `public.name`, `proxy` and `certbot.email`. Optional basic auth uses `access.restrict` and `access.credentials` containing htpasswd hashes. Ensure nginx can read the credentials file. |
 
-## Commands
-### `Deploy`
-Basically the tool has only one command: `deploy`.
-This command performs deploy to remote host.
-And it has a lot of options.
-
-#### Options
-Option | Example | Default | Description
---- | --- | --- | ---
-`--code` | `code` | - | Code of the image for tagging. |
-`--release` | `gelborg` | Latest git commit short hash, for example: `b2508fe`. | Release version of the image for tagging. |
-`--host` | `john@example.com` | - | Host where to run docker container. |
-`--as` | `source` or `image` or `registry` | - | Define deploy scenario:<br/>`source`: deploy source code as files and build on the remote host without files under the .gitignore;<br/>`image`: build locally and transfer image to the remote host. |
-`--config` | - | - | Pass path to custom config file. |
-`--help` | - | - | Show help readme. |
-
-#### `--as source` vs. `--as image` vs `--as registry`
-Which to chose?
-
-The first one (`--as source`) tells the tool to use the next flow:
-1. Copy-and-paste source code from local folder to remote host into `/tmp/...` folder.
-2. Build docker image on remote host via ssh from source code from `/tmp/...` folder.
-3. Run docker container on remote host.
-
-The second one (`--as image`) tells the tool to use the next flow:
-1. Build docker image locally.
-2. Archive image to `.tar` file and put it into local `/tmp/...` folder.
-3. Transfer archive to remote host and put it into `/tmp/...` remote folder.
-4. Load archive to docker from `/tmp/...` folder.
-5. Run docker container on remote host.
-
-The third one (`--as registry`) tells the tool to use the next flow:
-1. Build docker image locally.
-2. Push image to registry.
-3. Pull image from registry inside remote host.
-4. Run pulled docker container on remote host.
-
-I prefer to use the second scenario (`--as image`).
-
-## General commands
-All other commands from this tool are not usable as standalone commands.
-But, if something went wrong, you can just rerun failed command with logged arguments.
-
-Command | Description
---- | ---
-archive [options] | Archive image to temporary file.
-build [options] <path> | Build docker image from source code: local and remote build scenarios are allowed.
-clean [options] | Clean local and remote hosts.
-deploy [options] <path> | Deploy container to the remote host.
-load [options] | Load image from archive on remote host.
-login [options] | Login into registry locally or inside remote host.
-publish [options] <path> | Publish web site with nginx tool.
-pull [options] | Pull image from registry to remote host.
-push [options] | Push image to docker registry.
-run [options] | Run container on remote host.
-ssl [options] <path> | Generate ssl certificate for the site.
-transfer [options] | Transfer image archive to remote host.
-upload [options] <path> | Upload source code to the remote host.
-
-## Service commands
-Command | Description
---- | ---
-database-dump [options] <path> | Dump remote database docker container to the local file. Only mysql engine is supported now.
-folder-dump [options] <path> | Dump remote folder to the local folder.
-
-## Overrides for commands
-There is an ability to override some commands like `docker run` or `docker build`.
-You can pass custom arguments to this commands through `.json` settings file with `--config` argument.
-Section `default` will be used for all commands.
-Section `run:container` will be used to pass variables to docker run script.
-
-An example of `depler.json` which is passed with command `depler deploy --config depler.json`.
-Take a look at `${SSH_PRIVATE_KEY}`: this will be replaced with actual env value where depler command was launched.
-
-Next logic will be applied to the commands when it shows inside the console: `--build-arg SOME_VARIABLE="..."` will be turned into `--build-arg SOME_VARIABLE="*****"`, `--env SOME_VARIABLE="..."` will be turned into `--env SOME_VARIABLE="*****"` for the console outputs.
-It is useful when you pass secrets inside env variables.
-You can `echo` variables before depler to ensure that all variables exist in environment.
-
-Do not forget to add `"${VALUE}"` to correctly provide env variables values.
-
-```json
-{
-    "registry": {
-        "host": "$CI_REGISTRY",
-        "path": "$CI_PROJECT_PATH",
-        "username": "gitlab-ci-token",
-        "password": "$CI_JOB_TOKEN"
-    },
-    "image": {
-        "build-arg": [
-          "SSH_PRIVATE_KEY=\"${SSH_PRIVATE_KEY}\""
-        ]
-    },
-    "container": {
-        "publish": "8013:80",
-        "volume": "/data/ceater/uploads:/app/web/uploads",
-        "network": "webulla-ceater",
-        "env": [
-            "MYSQL_HOST=\"webulla-ceater-database\"",
-            "MYSQL_DATABASE=\"data\"",
-            "MYSQL_ROOT_USER=\"USER\"",
-            "MYSQL_ROOT_PASSWORD=\"PASSWORD\""
-        ]
-    }
-}
-```
-
-## Configure registry
-Define the following structure inside your `depler.json`.
-Where `host` - registry host like `registry.example.com`; `path` - path to your project, for example, inside gitlab like `gitlab-org/gitlab-foss`; `username` - registry user login; `password` - registry password.
-All registry options could be environment variables.
-To login into registry on remote host we transfer environment variables like `username` or `password` onto remote host ([see example here](https://superuser.com/a/163228)).
-
-```json
-{
-    "registry": {
-        "host": "$CI_REGISTRY",
-        "path": "$CI_PROJECT_PATH",
-        "username": "gitlab-ci-token",
-        "password": "$CI_JOB_TOKEN"
-    }
-}
-```
-
-## Full configuration file
-Take a look at the [type definition](src/models/Config.ts#L14).
-Also take a look at [the default configuration](src/defaults.json).
-
-
-## Questions and answers
-### How to dump remove mysql database which is running under a docker mysql container to your local computer?
-Run the following command.
-Replace `${container-name}` with your remote mysql container name, `default@192.168.1.1` with your remote user and host and `${password}` with your mysql container password.
-The default mysql user `root` can be changed with `---user` option.
-See `depler database-dump --help` for details.
-```bash
-depler database-dump --code ${container-name} --host ${user}@${host} --password '${password}' ~/Downloads
-```
-
-Example of the command for my database container used for the personal blog (`ip` and `password` are unreal).
-```bash
-depler database-dump --code me-blog-database --host default@192.168.1.1 --password 'qwerty' ~/Downloads
-```
-
-The sql file will be saved into `~/Downloads/me-blog-database-YYYY-MM-DD-HH-mm-ss.sql`.
-
-### How to dump remove folder to your local computer?
-Run the following command.
-Replace `${source}` with the real path to the remote source folder, `${target}` with the local target folder and `default@192.168.1.1` with your remote user and host.
-The default mysql user `root` can be changed with `---user` option.
-See `depler database-dump --help` for details.
-```bash
-depler folder-dump --host default@192.168.1.1 --source ${source} ${target}
-```
-
-Example of the command for my uploads folder used for the personal blog (`ip` is unreal).
-```bash
-depler folder-dump --host default@192.168.1.1 --source /data/me-blog-uploads ~/Downloads/me-blog-uploads
-```
-
-The contents of the source folder will be copied to `~/Downloads/me-blog-upload` folder.
+See the [changelog](CHANGELOG.md) and [upgrade checklist](docs/migration.md).

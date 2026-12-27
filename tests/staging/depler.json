@@ -1,0 +1,18 @@
+{
+  "registry": {
+    "host": "$CI_REGISTRY",
+    "path": "${CI_PROJECT_PATH}/staging",
+    "username": "$CI_REGISTRY_USER",
+    "password": "$CI_REGISTRY_PASSWORD"
+  },
+  "build": {
+    "cache": { "ref": "${CI_REGISTRY_IMAGE}/staging:buildcache" }
+  },
+  "container": {
+    "network": ["depler-staging", "depler-metrics"],
+    "env": ["STAGE=staging"],
+    "volume": "depler-staging-data:/data",
+    "stop-timeout": 1
+  },
+  "health": { "enabled": true, "timeout": 30, "interval": 1 }
+}
